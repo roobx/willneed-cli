@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_DIR="${WD_DATA_DIR:-$HOME/.local/share/wd}"
+DATA_FILE="$DATA_DIR/memory.tsv"
+mkdir -p "$DATA_DIR"
+touch "$DATA_FILE"
+
+usage() {
+  cat <<'TXT'
+wd - tiny memory CLI
+
+Usage:
+  wd add <text...>       Add a memory
+  wd "<text...>"         Shorthand for add
+  wd list [n]            List last n items (default: 20)
+  wd l [n]               Alias for list
+  wd search <query>      Search memories (case-insensitive)
+  wd s <query>           Alias for search
+  wd get <id|last>       Get one memory by id, or latest with 'last'
+  wd g <id|last>         Alias for get
+  wd above [--yes]       Propose remembering previous shell command
+  wd a [--yes]           Alias for above
+  wd clear [--yes]       Clear all saved memories
+  wd                     Same as: wd get last
+  wd path                Print storage path
+  wd help                Show this help
+TXT
+}
+
+now_iso() {
+  date -u +"%Y-%m-%dT%H:%M:%SZ"
+}
+
+new_id() {
+  printf '%s-%s' "$(date +%s)" "${RANDOM:-0}"
+}
+
+sanitize_text() {
+  tr '\n' ' ' | tr '\t' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//'
+}
+
+add_item() {
+  local raw text id ts
+  raw="$1"
+  text="$(printf '%s' "$raw" | sanitize_text)"
+  if [[ -z "$text" ]]; then
+    echo "Nothing to add." >&2
+    exit 1
+  fi
+  id="$(new_id)"
+  ts="$(now_iso)"
+  printf '%s\t%s\t%s\n' "$id" "$ts" "$text" >> "$DATA_FILE"
+  printf 'saved %s\n' "$id"
+}
+
+list_items() {
+  local n
+  n="${1:-20}"
+  if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+    echo "n must be a number" >&2
+    exit 1
+  fi
+  tail -n "$n" "$DATA_FILE" | awk -F '\t' '{printf "%s  %s  %s\n", $1, $2, $3}'
+}
+
+search_items() {
+  local q
+  q="$1"
+
+  if command -v rg >/dev/null 2>&1; then
+    rg -i -- "$q" "$DATA_FILE" || true
+  else
+    grep -Ei -- "$q" "$DATA_FILE" || true
+  fi
+}
+
+get_item() {
+  local key
+  key="$1"
+  if [[ "$key" == "last" ]]; then
+    tail -n 1 "$DATA_FILE" | awk -F '\t' '{printf "%s  %s  %s\n", $1, $2, $3}'
+    return 0
+  fi
+  awk -F '\t' -v id="$key" '$1==id {printf "%s  %s  %s\n", $1, $2, $3; found=1} END {if (!found) exit 1}' "$DATA_FILE" || {
+    echo "id not found: $key" >&2
+    exit 1
+  }
+}
+
+history_lines() {
+  local file
+  file="${WD_HISTORY_FILE:-}"
+
+  if [[ -n "$file" && -f "$file" ]]; then
+    cat "$file"
+    return 0
+  fi
+
+  if [[ -f "$HOME/.zsh_history" ]]; then
+    cat "$HOME/.zsh_history"
+    return 0
+  fi
+
+  if [[ -f "$HOME/.bash_history" ]]; then
+    cat "$HOME/.bash_history"
+    return 0
+  fi
+
+  return 1
+}
+
+last_non_wd_command() {
+  history_lines | awk '
+    {
+      line = $0
+      sub(/^: [0-9]+:[0-9]+;/, "", line)
+      if (line ~ /^[[:space:]]*$/) next
+      if (line ~ /^[[:space:]]*wd([[:space:]]|$)/) next
+      cmds[++n] = line
+    }
+    END {
+      for (i = n; i >= 1; i--) {
+        print cmds[i]
+        exit
+      }
+    }
+  '
+}
+
+remember_above() {
+  local auto_yes cmd answer
+  auto_yes="${1:-}"
+  cmd="$(last_non_wd_command || true)"
+
+  if [[ -z "$cmd" ]]; then
+    echo "No previous command found in history." >&2
+    exit 1
+  fi
+
+  if [[ "$auto_yes" != "--yes" ]]; then
+    printf 'Want to remember "%s"? [y/N] ' "$cmd" >&2
+    read -r answer
+    case "$answer" in
+      y|Y|yes|YES)
+        ;;
+      *)
+        echo "Skipped."
+        return 0
+        ;;
+    esac
+  fi
+
+  add_item "$cmd"
+}
+
+clear_all() {
+  local auto_yes answer
+  auto_yes="${1:-}"
+
+  if [[ "$auto_yes" != "--yes" ]]; then
+    printf 'Clear all memories in "%s"? [y/N] ' "$DATA_FILE" >&2
+    read -r answer
+    case "$answer" in
+      y|Y|yes|YES)
+        ;;
+      *)
+        echo "Skipped."
+        return 0
+        ;;
+    esac
+  fi
+
+  : > "$DATA_FILE"
+  echo "cleared"
+}
+
+cmd="${1:-get}"
+
+case "$cmd" in
+  help|-h|--help)
+    usage
+    ;;
+  path)
+    printf '%s\n' "$DATA_FILE"
+    ;;
+  add)
+    shift || true
+    if [[ $# -eq 0 ]]; then
+      echo "Usage: wd add <text...>" >&2
+      exit 1
+    fi
+    add_item "$*"
+    ;;
+  list|l)
+    shift || true
+    list_items "${1:-20}"
+    ;;
+  search|s)
+    shift || true
+    if [[ $# -eq 0 ]]; then
+      echo "Usage: wd search <query>" >&2
+      exit 1
+    fi
+    search_items "$*" | awk -F '\t' '{printf "%s  %s  %s\n", $1, $2, $3}'
+    ;;
+  get|g)
+    shift || true
+    get_item "${1:-last}"
+    ;;
+  above|a)
+    shift || true
+    remember_above "${1:-}"
+    ;;
+  clear)
+    shift || true
+    clear_all "${1:-}"
+    ;;
+  *)
+    add_item "$*"
+    ;;
+esac
